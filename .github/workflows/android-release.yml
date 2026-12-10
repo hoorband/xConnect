@@ -1,0 +1,146 @@
+# .github/workflows/android-release.yml
+name: xConnect Multi-ABI Android CI & Release
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-multi-abi-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Ensure debug keystore exists for debug signing config
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 --decode debug.keystore.base64 > debug.keystore
+              echo "Restored debug.keystore from debug.keystore.base64."
+            else
+              keytool -genkeypair -v -keystore debug.keystore \
+                -storepass android -alias androiddebugkey -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+              echo "Generated temporary CI debug.keystore."
+            fi
+          fi
+
+      - name: Read and validate application version
+        run: |
+          GRADLE_VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$GRADLE_VERSION" ]; then
+            echo "Error: Could not parse versionName from app/build.gradle.kts."
+            exit 1
+          fi
+          echo "APP_VERSION=$GRADLE_VERSION" >> "$GITHUB_ENV"
+          echo "Detected Gradle versionName: $GRADLE_VERSION"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            echo "Detected tag version: $TAG_VERSION"
+            if [ "$TAG_VERSION" != "$GRADLE_VERSION" ]; then
+              echo "Error: Tag version ($TAG_VERSION) does not match app/build.gradle.kts versionName ($GRADLE_VERSION)."
+              exit 1
+            fi
+          fi
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Build multi-architecture APKs
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+            export KEYSTORE_PATH="${{ github.workspace }}/my-upload-key.jks"
+            ./gradlew :app:assembleRelease -PenableAbiSplits=true --stacktrace
+            echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
+            echo "APK_OUTPUT_DIR=app/build/outputs/apk/release" >> "$GITHUB_ENV"
+          else
+            echo "Release signing secrets not configured; building installable debug-signed multi-ABI APKs."
+            ./gradlew :app:assembleDebug -PenableAbiSplits=true --stacktrace
+            echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
+            echo "APK_OUTPUT_DIR=app/build/outputs/apk/debug" >> "$GITHUB_ENV"
+          fi
+
+      - name: Package multi-ABI APKs and generate checksums
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          ABIS=("arm64-v8a" "armeabi-v7a" "x86" "x86_64" "universal")
+
+          for ABI in "${ABIS[@]}"; do
+            SRC_APK="${APK_OUTPUT_DIR}/app-${ABI}-${BUILD_VARIANT}.apk"
+            if [ ! -f "$SRC_APK" ]; then
+              echo "Error: Expected APK not found: $SRC_APK"
+              ls -la "$APK_OUTPUT_DIR" || true
+              exit 1
+            fi
+
+            if [ "$BUILD_VARIANT" = "release" ]; then
+              DEST_NAME="xConnect-${APP_VERSION}-Android-${ABI}.apk"
+            else
+              DEST_NAME="xConnect-${APP_VERSION}-Android-${ABI}-debug.apk"
+            fi
+
+            cp "$SRC_APK" "dist/${DEST_NAME}"
+            echo "Packaged: dist/${DEST_NAME}"
+          done
+
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f my-upload-key.jks
+
+      - name: Upload multi-ABI APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xConnect-${{ env.APP_VERSION }}-Android-APKs-${{ env.BUILD_VARIANT }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            ### xConnect v${{ env.APP_VERSION }} (${{ env.BUILD_VARIANT }})
+
+            Choose the APK matching your device CPU architecture:
+            - **`arm64-v8a`**: Modern 64-bit ARM phones and tablets (recommended for most devices)
+            - **`armeabi-v7a`**: Older 32-bit ARM devices
+            - **`x86_64`**: 64-bit x86 emulators, Chromebooks, and PCs
+            - **`x86`**: 32-bit x86 devices and emulators
+            - **`universal`**: Works on all architectures (larger file size)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

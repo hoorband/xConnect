@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- app/src/main/res/drawable/ic_xconnect_logo.xml -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="192"
+    android:viewportHeight="192">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M41.592,45.843 A74,74 0 0,1 170,96 A74,74 0 1,1 28.636,65.372"
+        android:strokeWidth="12"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M29.326,64.312 L76.841,87.542"
+        android:strokeWidth="12"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M96,116.714 C107.44,116.714 116.714,107.44 116.714,96 C116.714,84.56 107.44,75.286 96,75.286 C84.56,75.286 75.286,84.56 75.286,96 C75.286,107.44 84.56,116.714 96,116.714 Z"
+        android:strokeWidth="12"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

@@ -1,0 +1,6 @@
+{
+  "name": "xConnect",
+  "description": "Personal SSH VPN client with ProxyJump relay support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
