@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.3] - 2026-12-11
+- **Product Name:** xConnect
+- **New Version:** `1.2.3`
+- **Previous Version:** `1.2.2`
+- **Release Category:** PATCH (CI/CD JDK Fix)
+
+### Bug Fixes
+- Updated `.github/workflows/android-release.yml` from JDK 17 to **JDK 21** (`Temurin 21`), resolving `UnsupportedOperationException` in Robolectric `DefaultSdkProvider` for Android SDK 36 unit tests.
+
+---
+
 ## [1.2.2] - 2026-12-11
 - **Product Name:** xConnect
 - **New Version:** `1.2.2`
