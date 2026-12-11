@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -112,6 +113,7 @@ fun ConfigEditorSheet(
                 )
             }
 
+            // 1. Connection Name
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
@@ -125,34 +127,10 @@ fun ConfigEditorSheet(
                     .testTag("config_name_input"),
             )
 
-            OutlinedTextField(
-                value = finalHost,
-                onValueChange = {
-                    finalHost = it
-                    finalHostError = null
-                },
-                label = { Text(strings.fieldFinalHost) },
-                placeholder = { Text(strings.fieldFinalHostHint) },
-                trailingIcon = {
-                    Text(
-                        text = ":22",
-                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFamily),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(end = 12.dp),
-                    )
-                },
-                isError = finalHostError != null,
-                supportingText = finalHostError?.let { err -> { Text(err) } },
-                singleLine = true,
-                shape = RoundedCornerShape(8.dp),
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Next,
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("final_host_input"),
-            )
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // 2. Account Section (Username & Password)
+            ConfigSectionHeader(title = strings.sectionAccount)
 
             OutlinedTextField(
                 value = username,
@@ -196,11 +174,45 @@ fun ConfigEditorSheet(
                 shape = RoundedCornerShape(8.dp),
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Password,
-                    imeAction = if (useRelay) ImeAction.Next else ImeAction.Done,
+                    imeAction = ImeAction.Next,
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("password_input"),
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // 3. Servers Section (Final Server + ProxyJump Relay)
+            ConfigSectionHeader(title = strings.sectionServers)
+
+            OutlinedTextField(
+                value = finalHost,
+                onValueChange = {
+                    finalHost = it
+                    finalHostError = null
+                },
+                label = { Text(strings.fieldFinalHost) },
+                placeholder = { Text(strings.fieldFinalHostHint) },
+                trailingIcon = {
+                    Text(
+                        text = ":22",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFamily),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(end = 12.dp),
+                    )
+                },
+                isError = finalHostError != null,
+                supportingText = finalHostError?.let { err -> { Text(err) } },
+                singleLine = true,
+                shape = RoundedCornerShape(8.dp),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = if (useRelay) ImeAction.Next else ImeAction.Done,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("final_host_input"),
             )
 
             Surface(
@@ -350,5 +362,25 @@ fun ConfigEditorSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ConfigSectionHeader(title: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        HorizontalDivider(
+            thickness = 1.dp,
+            color = MaterialTheme.colorScheme.outline,
+            modifier = Modifier.weight(1f),
+        )
     }
 }

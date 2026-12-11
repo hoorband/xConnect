@@ -53,6 +53,7 @@ import com.example.data.SshConfigEntity
 import com.example.ui.HopUiState
 import com.example.ui.i18n.UiStrings
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.vpn.PingStatus
 import com.example.vpn.TunnelStatus
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -64,9 +65,11 @@ fun HomeScreen(
     onToggleConnection: (SshConfigEntity) -> Unit,
     onSelectConfig: (Long) -> Unit,
     onNavigateToConfigs: () -> Unit,
+    onPingGoogle: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val telemetry = uiState.telemetry
+    val pingState = uiState.pingState
     val activeConfig = uiState.activeConfig
     val isBusy = telemetry.status == TunnelStatus.CONNECTED || telemetry.status == TunnelStatus.CONNECTING
 
@@ -263,6 +266,85 @@ fun HomeScreen(
                         value = telemetry.dnsQueriesCount.toString(),
                         modifier = Modifier.weight(1f),
                     )
+                }
+            }
+
+            // Minimal Latency / Ping Row (google.com)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = strings.pingLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val resultText = when (pingState.status) {
+                            PingStatus.IDLE -> "--"
+                            PingStatus.PINGING -> strings.pingTesting
+                            PingStatus.SUCCESS -> {
+                                val mode = if (pingState.viaTunnel) strings.pingViaTunnel else strings.pingDirect
+                                "${pingState.latencyMs ?: 0} ${strings.pingMsUnit} · $mode"
+                            }
+                            PingStatus.ERROR -> strings.pingFailed
+                        }
+                        val resultColor = when (pingState.status) {
+                            PingStatus.SUCCESS -> MaterialTheme.colorScheme.primary
+                            PingStatus.ERROR -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
+                        Text(
+                            text = resultText,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = if (pingState.status == PingStatus.SUCCESS) {
+                                    JetBrainsMonoFamily
+                                } else {
+                                    MaterialTheme.typography.bodyMedium.fontFamily
+                                },
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            color = resultColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("ping_result_text"),
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    OutlinedButton(
+                        onClick = onPingGoogle,
+                        enabled = pingState.status != PingStatus.PINGING,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("ping_button"),
+                    ) {
+                        Text(
+                            text = if (pingState.status == PingStatus.PINGING) {
+                                strings.pingTesting
+                            } else {
+                                strings.pingButton
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
                 }
             }
 

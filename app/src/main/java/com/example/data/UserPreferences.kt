@@ -23,9 +23,18 @@ enum class AppThemeMode {
     LIGHT,
 }
 
+enum class AppAccent {
+    SAGE,
+    NEUTRAL,
+    SLATE,
+    AMBER,
+    CORAL,
+}
+
 data class AppPreferences(
     val language: AppLanguage = AppLanguage.EN,
     val themeMode: AppThemeMode = AppThemeMode.DARK,
+    val accent: AppAccent = AppAccent.SAGE,
     val selectedConfigId: Long? = null,
 )
 
@@ -33,6 +42,7 @@ class PreferencesRepository(private val context: Context) {
     private object Keys {
         val LANGUAGE = stringPreferencesKey("language")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val ACCENT_COLOR = stringPreferencesKey("accent_color")
         val SELECTED_CONFIG_ID = longPreferencesKey("selected_config_id")
     }
 
@@ -45,11 +55,14 @@ class PreferencesRepository(private val context: Context) {
             AppThemeMode.LIGHT.name -> AppThemeMode.LIGHT
             else -> AppThemeMode.DARK
         }
+        val accent = AppAccent.entries.firstOrNull { it.name == prefs[Keys.ACCENT_COLOR] }
+            ?: AppAccent.SAGE
         val selectedConfigId = prefs[Keys.SELECTED_CONFIG_ID]?.takeIf { it > 0L }
 
         AppPreferences(
             language = language,
             themeMode = themeMode,
+            accent = accent,
             selectedConfigId = selectedConfigId,
         )
     }
@@ -60,6 +73,10 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setThemeMode(themeMode: AppThemeMode) {
         context.dataStore.edit { it[Keys.THEME_MODE] = themeMode.name }
+    }
+
+    suspend fun setAccent(accent: AppAccent) {
+        context.dataStore.edit { it[Keys.ACCENT_COLOR] = accent.name }
     }
 
     suspend fun setSelectedConfigId(configId: Long?) {

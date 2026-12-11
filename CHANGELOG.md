@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.0] - 2026-12-11
+- **Product Name:** xConnect
+- **New Version:** `0.3.0` (Beta, `versionCode = 11`)
+- **Previous Version:** `1.2.3` (switched major version from `1` to `0` to reflect Beta status)
+- **Release Category:** MINOR (Beta Features, Persistent Service, Fonts & CI Release Fix)
+
+### New Features
+- **Ringed-Planet Icon Everywhere:** Replaced launcher icons (`ic_launcher_foreground.xml` day/night + mipmap PNGs), Android notification bar icon, and in-app brand icon with the new ringed-planet SVG adapted strictly to the neutral light/dark gray spectrum (`#DCDCDC` / `#282828`).
+- **Persistent Background Service & Notification Controls:** `HopVpnService` now starts in persistent foreground standby mode and keeps running even if the user closes or swipes the app UI away. Added quick notification bar actions: **Connect / Reconnect**, **Stop** (disconnects tunnel while keeping standby service alive), and **Exit** (the only action that terminates the service and removes it from memory).
+- **Google Latency Ping Check:** Added a **Ping (`www.google.com`)** quality check card on the home screen measuring TCP connect latency directly or through the active SSH/ProxyJump tunnel.
+- **Selectable Accent Colors:** Added an **Accent Color** picker in Settings (`Sage`, `Neutral`, `Slate`, `Amber`, `Coral`) calibrated for both dark charcoal and light stone themes.
+- **Bundled Full-Glyph Persian Vazirmatn Font:** Embedded static `Vazirmatn` Regular, Medium, SemiBold, and Bold `.ttf` font files directly inside `res/font/` and wired all 15 Material 3 typography slots so Persian UI renders offline without relying on system fonts.
+- **Reorganized Config Editor Sheet:** Reordered fields into **Connection Name** → **Account** (`Username`, `Password`) → **Servers** (`Final Server`, `ProxyJump Relay`) with clear section headers and spacing.
+
+### Bug Fixes & CI/CD Improvements
+- Fixed empty GitHub **Releases** page by publishing multi-ABI APKs as a GitHub Pre-release automatically on `main`/`master` pushes and `workflow_dispatch` runs (in addition to `v*.*.*` tag pushes).
+- Changed `versionName` to `0.3.0` while preserving monotonic `versionCode = 11` for smooth Android APK upgrades.
+
+---
+
 ## [1.2.3] - 2026-12-11
 - **Product Name:** xConnect
 - **New Version:** `1.2.3`

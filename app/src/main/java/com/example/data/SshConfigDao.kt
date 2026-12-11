@@ -16,6 +16,9 @@ interface SshConfigDao {
     @Query("SELECT * FROM ssh_configs WHERE id = :id LIMIT 1")
     suspend fun getConfigById(id: Long): SshConfigEntity?
 
+    @Query("SELECT * FROM ssh_configs ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun getLatestConfig(): SshConfigEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertConfig(config: SshConfigEntity): Long
 

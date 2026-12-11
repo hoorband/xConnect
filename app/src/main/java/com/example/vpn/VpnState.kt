@@ -1,8 +1,11 @@
 // app/src/main/java/com/example/vpn/VpnState.kt
 package com.example.vpn
 
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.atomic.AtomicLong
@@ -20,6 +23,21 @@ enum class LogLevel {
     WARN,
     ERROR,
 }
+
+enum class PingStatus {
+    IDLE,
+    PINGING,
+    SUCCESS,
+    ERROR,
+}
+
+data class PingState(
+    val status: PingStatus = PingStatus.IDLE,
+    val target: String = "www.google.com",
+    val latencyMs: Long? = null,
+    val viaTunnel: Boolean = false,
+    val errorMessage: String? = null,
+)
 
 data class LogEntry(
     val id: Long,
@@ -46,10 +64,66 @@ object VpnStateHolder {
     private val _telemetry = MutableStateFlow(TunnelTelemetry())
     val telemetry: StateFlow<TunnelTelemetry> = _telemetry.asStateFlow()
 
+    private val _pingState = MutableStateFlow(PingState())
+    val pingState: StateFlow<PingState> = _pingState.asStateFlow()
+
     private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
     val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
 
+    private val _serviceRunning = MutableStateFlow(false)
+    val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
+
+    private val _exitEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val exitEvents: SharedFlow<Unit> = _exitEvents.asSharedFlow()
+
+    @Volatile
+    private var tunnelPingProbe: (() -> Long)? = null
+
     private val logIdCounter = AtomicLong(1L)
+
+    fun setServiceRunning(running: Boolean) {
+        _serviceRunning.value = running
+    }
+
+    fun registerTunnelPingProbe(probe: (() -> Long)?) {
+        tunnelPingProbe = probe
+    }
+
+    fun runTunnelPingProbe(): Long? = tunnelPingProbe?.invoke()
+
+    fun notifyAppExit() {
+        _exitEvents.tryEmit(Unit)
+    }
+
+    fun setPingRunning(viaTunnel: Boolean) {
+        _pingState.value = PingState(
+            status = PingStatus.PINGING,
+            target = "www.google.com",
+            latencyMs = null,
+            viaTunnel = viaTunnel,
+            errorMessage = null,
+        )
+    }
+
+    fun setPingSuccess(latencyMs: Long, viaTunnel: Boolean) {
+        _pingState.value = PingState(
+            status = PingStatus.SUCCESS,
+            target = "www.google.com",
+            latencyMs = latencyMs,
+            viaTunnel = viaTunnel,
+            errorMessage = null,
+        )
+    }
+
+    fun setPingError(message: String, viaTunnel: Boolean) {
+        _pingState.value = PingState(
+            status = PingStatus.ERROR,
+            target = "www.google.com",
+            latencyMs = null,
+            viaTunnel = viaTunnel,
+            errorMessage = message,
+        )
+    }
 
     fun setConnecting(
         configId: Long,

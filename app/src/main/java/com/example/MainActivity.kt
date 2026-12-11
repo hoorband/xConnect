@@ -3,6 +3,7 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -45,7 +46,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,6 +63,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -72,7 +76,9 @@ import com.example.ui.screens.ConfigsScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.HopTunnelTheme
+import com.example.vpn.HopVpnService
 import com.example.vpn.TunnelStatus
+import com.example.vpn.VpnStateHolder
 import kotlinx.coroutines.launch
 
 private const val ROUTE_TUNNEL = "tunnel"
@@ -87,19 +93,57 @@ private data class NavDestination(
 )
 
 class MainActivity : ComponentActivity() {
+    private var notificationPermissionTrigger by mutableLongStateOf(0L)
+    private var vpnPermissionRequestConfigId by mutableStateOf<Long?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleIntentExtras(intent)
+
+        lifecycleScope.launch {
+            VpnStateHolder.exitEvents.collect {
+                finishAndRemoveTask()
+            }
+        }
+
         setContent {
             val viewModel: HopViewModel = viewModel()
-            HopTunnelApp(viewModel = viewModel)
+            HopTunnelApp(
+                viewModel = viewModel,
+                vpnPermissionRequestConfigId = vpnPermissionRequestConfigId,
+                onConsumedVpnPermissionRequest = { vpnPermissionRequestConfigId = null },
+            )
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntentExtras(intent)
+    }
+
+    private fun handleIntentExtras(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_VPN_PERMISSION, false) == true) {
+            val cfgId = intent.getLongExtra(HopVpnService.EXTRA_CONFIG_ID, -1L)
+            vpnPermissionRequestConfigId = cfgId
+            intent.removeExtra(EXTRA_REQUEST_VPN_PERMISSION)
+        }
+        notificationPermissionTrigger = System.currentTimeMillis()
+    }
+
+    companion object {
+        const val EXTRA_REQUEST_VPN_PERMISSION = "extra_request_vpn_permission"
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HopTunnelApp(viewModel: HopViewModel) {
+fun HopTunnelApp(
+    viewModel: HopViewModel,
+    vpnPermissionRequestConfigId: Long? = null,
+    onConsumedVpnPermissionRequest: () -> Unit = {},
+) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val strings = stringsFor(uiState.preferences.language)
     val darkTheme = uiState.preferences.themeMode == AppThemeMode.DARK
@@ -119,16 +163,19 @@ fun HopTunnelApp(viewModel: HopViewModel) {
     ) { result ->
         val configId = pendingConfigIdToConnect
         pendingConfigIdToConnect = null
-        if (result.resultCode == Activity.RESULT_OK && configId != null) {
+        if (result.resultCode == Activity.RESULT_OK && configId != null && configId > 0L) {
             viewModel.startVpn(configId)
-        } else {
+        } else if (result.resultCode != Activity.RESULT_OK) {
             scope.launch { snackbarHostState.showSnackbar(strings.vpnPermissionDenied) }
         }
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-    ) { _ ->
+    ) { granted ->
+        if (granted) {
+            viewModel.ensureStandbyServiceRunning()
+        }
         val configId = pendingConfigIdToConnect ?: return@rememberLauncherForActivityResult
         val prepareIntent = viewModel.prepareVpnIntent()
         if (prepareIntent != null) {
@@ -136,6 +183,35 @@ fun HopTunnelApp(viewModel: HopViewModel) {
         } else {
             pendingConfigIdToConnect = null
             viewModel.startVpn(configId)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                viewModel.ensureStandbyServiceRunning()
+            } else {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } else {
+            viewModel.ensureStandbyServiceRunning()
+        }
+    }
+
+    LaunchedEffect(vpnPermissionRequestConfigId) {
+        val cfgId = vpnPermissionRequestConfigId ?: return@LaunchedEffect
+        onConsumedVpnPermissionRequest()
+        val targetId = if (cfgId > 0L) cfgId else uiState.activeConfig?.id
+        val prepareIntent = viewModel.prepareVpnIntent()
+        if (prepareIntent != null) {
+            pendingConfigIdToConnect = targetId
+            vpnPermissionLauncher.launch(prepareIntent)
+        } else if (targetId != null && targetId > 0L) {
+            viewModel.startVpn(targetId)
         }
     }
 
@@ -192,6 +268,7 @@ fun HopTunnelApp(viewModel: HopViewModel) {
     HopTunnelTheme(
         darkTheme = darkTheme,
         language = uiState.preferences.language,
+        accent = uiState.preferences.accent,
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useNavigationRail = maxWidth >= 600.dp
@@ -316,6 +393,7 @@ fun HopTunnelApp(viewModel: HopViewModel) {
                                 },
                                 onSelectConfig = viewModel::selectConfig,
                                 onNavigateToConfigs = { navigateTo(ROUTE_CONFIGS) },
+                                onPingGoogle = viewModel::pingGoogle,
                             )
                         }
 
@@ -334,6 +412,7 @@ fun HopTunnelApp(viewModel: HopViewModel) {
                                 uiState = uiState,
                                 strings = strings,
                                 onSetThemeMode = viewModel::setThemeMode,
+                                onSetAccent = viewModel::setAccent,
                                 onSetLanguage = viewModel::setLanguage,
                                 onClearLogs = viewModel::clearLogs,
                             )
