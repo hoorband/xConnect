@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.1] - 2026-12-11
+- **Product Name:** xConnect
+- **New Version:** `1.2.1`
+- **Previous Version:** `1.2.0`
+- **Release Category:** PATCH (Visual / Icon Color Alignment)
+
+### Improvements
+- Aligned all launcher and in-app xConnect icons strictly with the neutral light/dark gray-spectrum theme (`#DCDCDC` on `#464646`–`#2E2E2E` in dark mode, `#282828` on `#DFDFDF`–`#CFCFCF` in light mode) and removed saturated color accents from the icon strokes.
+- Added day/night adaptive icon resources (`drawable/` for light gray and `drawable-night/` for dark charcoal gray) alongside updated neutral charcoal PNG fallbacks across all mipmap densities.
+
+---
+
 ## [1.2.0] - 2026-12-10
 - **Product Name:** xConnect
 - **New Version:** `1.2.0`

@@ -211,7 +211,7 @@ fun HopTunnelApp(viewModel: HopViewModel) {
                                     Icon(
                                         painter = painterResource(id = R.drawable.ic_xconnect_logo),
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
+                                        tint = MaterialTheme.colorScheme.onSurface,
                                         modifier = Modifier.size(22.dp),
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
