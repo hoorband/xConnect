@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.2] - 2026-12-11
+- **Product Name:** xConnect
+- **New Version:** `1.2.2`
+- **Previous Version:** `1.2.1`
+- **Release Category:** PATCH (CI/CD Bug Fix)
+
+### Bug Fixes
+- Replaced `android-actions/setup-android@v3` in `.github/workflows/android-release.yml` (which failed with `Warning: Failed to find package 'tools'`) with direct license acceptance via the runner's preinstalled `cmdline-tools` `sdkmanager`.
+
+---
+
 ## [1.2.1] - 2026-12-11
 - **Product Name:** xConnect
 - **New Version:** `1.2.1`
