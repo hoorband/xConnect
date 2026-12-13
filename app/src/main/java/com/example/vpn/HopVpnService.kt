@@ -10,6 +10,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -24,19 +26,36 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class HopVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var connectionJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
+
+    @Volatile
     private var sshManager: SshTunnelManager? = null
+
+    @Volatile
     private var tunForwarder: TunForwarder? = null
 
     @Volatile
     private var lastConfigId: Long = -1L
+
+    @Volatile
+    private var activeUnderlyingNetwork: Network? = null
+
+    private val manualStopRequested = AtomicBoolean(true)
+    private val sessionGeneration = AtomicLong(0L)
 
     override fun onCreate() {
         super.onCreate()
@@ -92,6 +111,8 @@ class HopVpnService : VpnService() {
             return
         }
 
+        manualStopRequested.set(false)
+        val gen = sessionGeneration.incrementAndGet()
         connectionJob?.cancel()
         connectionJob = serviceScope.launch {
             val resolvedConfig = resolveTargetConfig(explicitConfigId)
@@ -101,7 +122,7 @@ class HopVpnService : VpnService() {
                 return@launch
             }
             lastConfigId = resolvedConfig.id
-            startTunnelWithConfig(resolvedConfig)
+            connectWithAutoRecovery(resolvedConfig, gen)
         }
     }
 
@@ -122,7 +143,36 @@ class HopVpnService : VpnService() {
         return dao.getLatestConfig()
     }
 
-    private suspend fun startTunnelWithConfig(config: SshConfigEntity) {
+    private suspend fun connectWithAutoRecovery(config: SshConfigEntity, gen: Long) {
+        registerUnderlyingNetworkMonitor(gen)
+        var backoffMs = 1_500L
+
+        while (!manualStopRequested.get() && sessionGeneration.get() == gen && serviceScope.isActive) {
+            val connected = establishSessionOnce(config, gen)
+            if (!connected) {
+                if (manualStopRequested.get() || sessionGeneration.get() != gen) break
+                delay(backoffMs)
+                backoffMs = (backoffMs * 2L).coerceAtMost(8_000L)
+                continue
+            }
+
+            backoffMs = 1_500L
+            // Monitor tunnel health continuously; auto-reconnect immediately if SSH drops
+            while (!manualStopRequested.get() && sessionGeneration.get() == gen && serviceScope.isActive) {
+                delay(3_000L)
+                if (manualStopRequested.get() || sessionGeneration.get() != gen) break
+                val alive = sshManager?.isConnected() == true
+                if (!alive) {
+                    VpnStateHolder.log(LogLevel.WARN, "SSH link interrupted; reconnecting automatically...")
+                    updateNotification("Reconnecting: ${config.name}...")
+                    break
+                }
+            }
+        }
+    }
+
+    private suspend fun establishSessionOnce(config: SshConfigEntity, gen: Long): Boolean {
+        if (manualStopRequested.get() || sessionGeneration.get() != gen) return false
         cleanupResources()
 
         val routeLabel = if (config.useRelay && config.relayHost.isNotBlank()) {
@@ -131,7 +181,7 @@ class HopVpnService : VpnService() {
             "${config.finalHost}:22"
         }
 
-        try {
+        return try {
             VpnStateHolder.setConnecting(
                 configId = config.id,
                 configName = config.name,
@@ -140,11 +190,12 @@ class HopVpnService : VpnService() {
             updateNotification("Connecting: ${config.name}...")
             VpnStateHolder.log(
                 LogLevel.INFO,
-                "Starting xConnect (${config.name}) | Standard DNS over SSH",
+                "Connecting xConnect (${config.name}) via $routeLabel",
             )
 
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val underlyingNetwork = cm.activeNetwork
+            val underlyingNetwork = resolvePhysicalActiveNetwork(cm)
+            activeUnderlyingNetwork = underlyingNetwork
 
             val (tun, selfDisallowed) = establishTunInterface(config, underlyingNetwork)
             tunInterface = tun
@@ -161,15 +212,17 @@ class HopVpnService : VpnService() {
             } else {
                 config.finalHost
             }
-            VpnStateHolder.log(LogLevel.INFO, "Resolving $entryHost...")
             val resolvedEntryIp = resolveHostIp(entryHost, underlyingNetwork)
-            VpnStateHolder.log(LogLevel.INFO, "Resolved $entryHost -> $resolvedEntryIp")
-
             manager.connect(config, resolvedEntryIp)
+
+            if (manualStopRequested.get() || sessionGeneration.get() != gen) {
+                cleanupResources()
+                return false
+            }
 
             VpnStateHolder.registerTunnelPingProbe {
                 val startNs = System.nanoTime()
-                val channel = manager.openDirectTcpChannel("www.google.com", 443)
+                val channel = manager.openDirectTcpChannel("www.google.com", 443, timeoutMs = 6_000)
                 runCatching { channel.disconnect() }
                 ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
             }
@@ -184,15 +237,70 @@ class HopVpnService : VpnService() {
 
             VpnStateHolder.setConnected()
             updateNotification("Connected: $routeLabel")
-            VpnStateHolder.log(LogLevel.SUCCESS, "Full-device VPN active via $routeLabel (DNS over SSH TCP)")
+            VpnStateHolder.log(LogLevel.SUCCESS, "Tunnel active via $routeLabel")
+            true
         } catch (t: Throwable) {
             val message = t.message ?: t.javaClass.simpleName
             VpnStateHolder.log(LogLevel.ERROR, "Tunnel failed: $message")
             VpnStateHolder.setError(message)
             cleanupResources()
-            // Keep persistent standby notification active unless user explicitly presses Exit
-            updateNotification("Error: $message")
+            updateNotification("Reconnecting: $message")
+            false
         }
+    }
+
+    private fun resolvePhysicalActiveNetwork(cm: ConnectivityManager): Network? {
+        val active = cm.activeNetwork
+        if (active != null) {
+            val caps = cm.getNetworkCapabilities(active)
+            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                return active
+            }
+        }
+        @Suppress("DEPRECATION")
+        return cm.allNetworks.firstOrNull { net ->
+            val caps = cm.getNetworkCapabilities(net)
+            caps != null &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        }
+    }
+
+    private fun registerUnderlyingNetworkMonitor(gen: Long) {
+        unregisterNetworkMonitor()
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (manualStopRequested.get() || sessionGeneration.get() != gen) return
+                val current = activeUnderlyingNetwork
+                if (current != null && current != network) {
+                    VpnStateHolder.log(LogLevel.INFO, "Network changed; refreshing SSH tunnel...")
+                    runCatching { sshManager?.disconnect() }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (manualStopRequested.get() || sessionGeneration.get() != gen) return
+                if (activeUnderlyingNetwork == network) {
+                    VpnStateHolder.log(LogLevel.WARN, "Underlying network lost; waiting to reconnect...")
+                    runCatching { sshManager?.disconnect() }
+                }
+            }
+        }
+        networkCallback = callback
+        runCatching { cm.registerNetworkCallback(request, callback) }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        runCatching { cm.unregisterNetworkCallback(cb) }
     }
 
     private fun resolveHostIp(host: String, underlyingNetwork: Network?): String {
@@ -209,7 +317,7 @@ class HopVpnService : VpnService() {
     ): Pair<ParcelFileDescriptor, Boolean> {
         val builder = Builder()
             .setSession("xConnect - ${config.name}")
-            .setMtu(1400)
+            .setMtu(1500)
             .addAddress("10.8.0.2", 32)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("8.8.8.8")
@@ -231,7 +339,10 @@ class HopVpnService : VpnService() {
     }
 
     private fun stopTunnelKeepStandby() {
+        manualStopRequested.set(true)
+        sessionGeneration.incrementAndGet()
         connectionJob?.cancel()
+        unregisterNetworkMonitor()
         cleanupResources()
         VpnStateHolder.setDisconnected()
         VpnStateHolder.log(LogLevel.INFO, "VPN stopped (service running in standby)")
@@ -239,7 +350,10 @@ class HopVpnService : VpnService() {
     }
 
     private fun exitServiceCompletely() {
+        manualStopRequested.set(true)
+        sessionGeneration.incrementAndGet()
         connectionJob?.cancel()
+        unregisterNetworkMonitor()
         cleanupResources()
         VpnStateHolder.setDisconnected()
         VpnStateHolder.setServiceRunning(false)
@@ -369,6 +483,7 @@ class HopVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        unregisterNetworkMonitor()
         cleanupResources()
         VpnStateHolder.setServiceRunning(false)
         serviceScope.cancel()

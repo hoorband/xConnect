@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.SshConfigEntity
 import com.example.ui.HopUiState
+import com.example.ui.HopViewModel
 import com.example.ui.i18n.UiStrings
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.vpn.PingStatus
@@ -298,10 +299,18 @@ fun HomeScreen(
                             PingStatus.IDLE -> "--"
                             PingStatus.PINGING -> strings.pingTesting
                             PingStatus.SUCCESS -> {
-                                val mode = if (pingState.viaTunnel) strings.pingViaTunnel else strings.pingDirect
-                                "${pingState.latencyMs ?: 0} ${strings.pingMsUnit} · $mode"
+                                val sourceLabel = pingState.testedConfigName?.takeIf { it.isNotBlank() }
+                                    ?: if (pingState.viaTunnel) strings.pingViaTunnel else strings.pingDirect
+                                "${pingState.latencyMs ?: 0} ${strings.pingMsUnit} · $sourceLabel"
                             }
-                            PingStatus.ERROR -> strings.pingFailed
+                            PingStatus.ERROR -> {
+                                if (pingState.errorMessage == HopViewModel.NO_CONFIG_ERROR) {
+                                    strings.pingNoConfig
+                                } else {
+                                    val cfgName = pingState.testedConfigName?.takeIf { it.isNotBlank() }
+                                    if (cfgName != null) "${strings.pingFailed} · $cfgName" else strings.pingFailed
+                                }
+                            }
                         }
                         val resultColor = when (pingState.status) {
                             PingStatus.SUCCESS -> MaterialTheme.colorScheme.primary
@@ -453,13 +462,51 @@ fun HomeScreen(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                if (selected) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Check,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    val cfgPing = pingState.perConfigResults[cfg.id]
+                                    if (cfgPing != null) {
+                                        val badgeText = when (cfgPing.status) {
+                                            PingStatus.PINGING -> "..."
+                                            PingStatus.SUCCESS -> "${cfgPing.latencyMs ?: 0} ms"
+                                            PingStatus.ERROR -> strings.pingUnavailable
+                                            PingStatus.IDLE -> null
+                                        }
+                                        val badgeColor = when (cfgPing.status) {
+                                            PingStatus.SUCCESS -> MaterialTheme.colorScheme.primary
+                                            PingStatus.ERROR -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                        if (badgeText != null) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                            ) {
+                                                Text(
+                                                    text = badgeText,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontFamily = JetBrainsMonoFamily,
+                                                        fontWeight = FontWeight.Medium,
+                                                    ),
+                                                    color = badgeColor,
+                                                    modifier = Modifier
+                                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                        .testTag("config_ping_badge_${cfg.id}"),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
                                 }
                             }
                         }

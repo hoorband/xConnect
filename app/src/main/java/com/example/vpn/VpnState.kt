@@ -31,12 +31,20 @@ enum class PingStatus {
     ERROR,
 }
 
+data class ConfigPingResult(
+    val status: PingStatus,
+    val latencyMs: Long? = null,
+    val errorMessage: String? = null,
+)
+
 data class PingState(
     val status: PingStatus = PingStatus.IDLE,
     val target: String = "www.google.com",
     val latencyMs: Long? = null,
     val viaTunnel: Boolean = false,
+    val testedConfigName: String? = null,
     val errorMessage: String? = null,
+    val perConfigResults: Map<Long, ConfigPingResult> = emptyMap(),
 )
 
 data class LogEntry(
@@ -95,34 +103,53 @@ object VpnStateHolder {
         _exitEvents.tryEmit(Unit)
     }
 
-    fun setPingRunning(viaTunnel: Boolean) {
-        _pingState.value = PingState(
-            status = PingStatus.PINGING,
-            target = "www.google.com",
-            latencyMs = null,
-            viaTunnel = viaTunnel,
-            errorMessage = null,
-        )
+    fun setPingRunning(viaTunnel: Boolean, configIds: List<Long> = emptyList()) {
+        val pendingMap = configIds.associateWith { ConfigPingResult(status = PingStatus.PINGING) }
+        _pingState.update { current ->
+            PingState(
+                status = PingStatus.PINGING,
+                target = "www.google.com",
+                latencyMs = null,
+                viaTunnel = viaTunnel,
+                testedConfigName = null,
+                errorMessage = null,
+                perConfigResults = if (pendingMap.isNotEmpty()) pendingMap else current.perConfigResults,
+            )
+        }
     }
 
-    fun setPingSuccess(latencyMs: Long, viaTunnel: Boolean) {
-        _pingState.value = PingState(
-            status = PingStatus.SUCCESS,
-            target = "www.google.com",
-            latencyMs = latencyMs,
-            viaTunnel = viaTunnel,
-            errorMessage = null,
-        )
+    fun updateConfigPingResult(configId: Long, result: ConfigPingResult) {
+        _pingState.update { current ->
+            current.copy(
+                perConfigResults = current.perConfigResults + (configId to result),
+            )
+        }
     }
 
-    fun setPingError(message: String, viaTunnel: Boolean) {
-        _pingState.value = PingState(
-            status = PingStatus.ERROR,
-            target = "www.google.com",
-            latencyMs = null,
-            viaTunnel = viaTunnel,
-            errorMessage = message,
-        )
+    fun setPingSuccess(latencyMs: Long, viaTunnel: Boolean, configName: String? = null) {
+        _pingState.update { current ->
+            current.copy(
+                status = PingStatus.SUCCESS,
+                target = "www.google.com",
+                latencyMs = latencyMs,
+                viaTunnel = viaTunnel,
+                testedConfigName = configName,
+                errorMessage = null,
+            )
+        }
+    }
+
+    fun setPingError(message: String, viaTunnel: Boolean, configName: String? = null) {
+        _pingState.update { current ->
+            current.copy(
+                status = PingStatus.ERROR,
+                target = "www.google.com",
+                latencyMs = null,
+                viaTunnel = viaTunnel,
+                testedConfigName = configName,
+                errorMessage = message,
+            )
+        }
     }
 
     fun setConnecting(

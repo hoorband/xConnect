@@ -15,22 +15,28 @@ import com.example.data.ConfigRepository
 import com.example.data.HopDatabase
 import com.example.data.PreferencesRepository
 import com.example.data.SshConfigEntity
+import com.example.vpn.ConfigPingResult
 import com.example.vpn.HopVpnService
 import com.example.vpn.LogEntry
 import com.example.vpn.LogLevel
 import com.example.vpn.PingState
+import com.example.vpn.PingStatus
+import com.example.vpn.SshTunnelManager
 import com.example.vpn.TunnelStatus
 import com.example.vpn.TunnelTelemetry
 import com.example.vpn.VpnStateHolder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.net.InetSocketAddress
-import java.net.Socket
+import java.net.InetAddress
 
 data class HopUiState(
     val configs: List<SshConfigEntity> = emptyList(),
@@ -165,41 +171,160 @@ class HopViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pingGoogle() {
-        val isTunnelConnected = VpnStateHolder.telemetry.value.status == TunnelStatus.CONNECTED
-        VpnStateHolder.setPingRunning(viaTunnel = isTunnelConnected)
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    if (isTunnelConnected) {
-                        val probed = VpnStateHolder.runTunnelPingProbe()
-                        if (probed != null) {
-                            probed
-                        } else {
-                            measureDirectTcpPingMs("www.google.com", 443)
-                        }
-                    } else {
-                        measureDirectTcpPingMs("www.google.com", 443)
+        val snapshot = uiState.value
+        val telemetry = snapshot.telemetry
+        if (telemetry.status == TunnelStatus.CONNECTED) {
+            val activeId = telemetry.activeConfigId
+            val activeName = telemetry.activeConfigName
+            VpnStateHolder.setPingRunning(
+                viaTunnel = true,
+                configIds = if (activeId != null) listOf(activeId) else emptyList(),
+            )
+            viewModelScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        VpnStateHolder.runTunnelPingProbe()
+                            ?: throw IllegalStateException("Active tunnel probe unavailable")
                     }
                 }
+                result.onSuccess { latencyMs ->
+                    if (activeId != null) {
+                        VpnStateHolder.updateConfigPingResult(
+                            activeId,
+                            ConfigPingResult(status = PingStatus.SUCCESS, latencyMs = latencyMs),
+                        )
+                    }
+                    VpnStateHolder.setPingSuccess(
+                        latencyMs = latencyMs,
+                        viaTunnel = true,
+                        configName = activeName,
+                    )
+                    VpnStateHolder.log(
+                        LogLevel.INFO,
+                        "Ping www.google.com (${activeName ?: "SSH tunnel"}): ${latencyMs} ms",
+                    )
+                }.onFailure { err ->
+                    val msg = err.message ?: err.javaClass.simpleName
+                    if (activeId != null) {
+                        VpnStateHolder.updateConfigPingResult(
+                            activeId,
+                            ConfigPingResult(status = PingStatus.ERROR, errorMessage = msg),
+                        )
+                    }
+                    VpnStateHolder.setPingError(
+                        message = msg,
+                        viaTunnel = true,
+                        configName = activeName,
+                    )
+                    VpnStateHolder.log(LogLevel.WARN, "Ping www.google.com failed: $msg")
+                }
             }
-            result.onSuccess { latencyMs ->
-                VpnStateHolder.setPingSuccess(latencyMs = latencyMs, viaTunnel = isTunnelConnected)
-                val mode = if (isTunnelConnected) "SSH tunnel" else "direct"
-                VpnStateHolder.log(LogLevel.INFO, "Ping www.google.com ($mode): ${latencyMs} ms")
-            }.onFailure { err ->
-                val msg = err.message ?: err.javaClass.simpleName
-                VpnStateHolder.setPingError(message = msg, viaTunnel = isTunnelConnected)
-                VpnStateHolder.log(LogLevel.WARN, "Ping www.google.com failed: $msg")
+            return
+        }
+
+        val configs = snapshot.configs
+        if (configs.isEmpty()) {
+            VpnStateHolder.setPingError(
+                message = NO_CONFIG_ERROR,
+                viaTunnel = false,
+            )
+            return
+        }
+
+        VpnStateHolder.setPingRunning(
+            viaTunnel = true,
+            configIds = configs.map { it.id },
+        )
+        viewModelScope.launch {
+            val semaphore = Semaphore(3)
+            val outcomes = withContext(Dispatchers.IO) {
+                configs.map { cfg ->
+                    async {
+                        semaphore.withPermit {
+                            val probeResult = runCatching { measureConfigPingMs(cfg) }
+                            probeResult.fold(
+                                onSuccess = { ms ->
+                                    VpnStateHolder.updateConfigPingResult(
+                                        cfg.id,
+                                        ConfigPingResult(status = PingStatus.SUCCESS, latencyMs = ms),
+                                    )
+                                    VpnStateHolder.log(
+                                        LogLevel.INFO,
+                                        "Ping www.google.com (${cfg.name}): ${ms} ms",
+                                    )
+                                    cfg to Result.success(ms)
+                                },
+                                onFailure = { err ->
+                                    val msg = err.message ?: err.javaClass.simpleName
+                                    VpnStateHolder.updateConfigPingResult(
+                                        cfg.id,
+                                        ConfigPingResult(status = PingStatus.ERROR, errorMessage = msg),
+                                    )
+                                    VpnStateHolder.log(
+                                        LogLevel.WARN,
+                                        "Ping www.google.com (${cfg.name}) failed: $msg",
+                                    )
+                                    cfg to Result.failure<Long>(err)
+                                },
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            val selectedId = snapshot.activeConfig?.id
+            val preferredSuccess = outcomes.firstOrNull { (cfg, res) ->
+                cfg.id == selectedId && res.isSuccess
+            }
+            val fastestSuccess = outcomes
+                .filter { it.second.isSuccess }
+                .minByOrNull { it.second.getOrThrow() }
+
+            val winner = preferredSuccess ?: fastestSuccess
+            if (winner != null) {
+                val (cfg, res) = winner
+                VpnStateHolder.setPingSuccess(
+                    latencyMs = res.getOrThrow(),
+                    viaTunnel = true,
+                    configName = cfg.name,
+                )
+            } else {
+                val firstErr = outcomes.firstOrNull()?.second?.exceptionOrNull()?.message ?: "Unreachable"
+                VpnStateHolder.setPingError(
+                    message = firstErr,
+                    viaTunnel = true,
+                    configName = snapshot.activeConfig?.name,
+                )
             }
         }
     }
 
-    private fun measureDirectTcpPingMs(host: String, port: Int): Long {
-        val startNs = System.nanoTime()
-        Socket().use { socket ->
-            socket.connect(InetSocketAddress(host, port), PING_TIMEOUT_MS)
+    private fun measureConfigPingMs(config: SshConfigEntity): Long {
+        val manager = SshTunnelManager(vpnService = null)
+        try {
+            val entryHost = if (config.useRelay && config.relayHost.isNotBlank()) {
+                config.relayHost.trim()
+            } else {
+                config.finalHost.trim()
+            }
+            val resolvedEntryIp = InetAddress.getByName(entryHost).hostAddress ?: entryHost
+            manager.connect(
+                config = config,
+                resolvedEntryHost = resolvedEntryIp,
+                connectTimeoutMs = PING_SSH_TIMEOUT_MS,
+                logEvents = false,
+            )
+            val startNs = System.nanoTime()
+            val channel = manager.openDirectTcpChannel(
+                destHost = "www.google.com",
+                destPort = 443,
+                timeoutMs = PING_CHANNEL_TIMEOUT_MS,
+            )
+            runCatching { channel.disconnect() }
+            return ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        } finally {
+            manager.disconnect()
         }
-        return ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
     }
 
     private fun startForegroundCompat(app: Application, intent: Intent) {
@@ -215,6 +340,8 @@ class HopViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
-        private const val PING_TIMEOUT_MS = 5_000
+        private const val PING_SSH_TIMEOUT_MS = 8_000
+        private const val PING_CHANNEL_TIMEOUT_MS = 6_000
+        const val NO_CONFIG_ERROR = "NO_CONFIG"
     }
 }

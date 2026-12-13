@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.1] - 2026-12-13
+- **Product Name:** xConnect
+- **New Version:** `0.3.1` (Beta, `versionCode = 12`)
+- **Previous Version:** `0.3.0`
+- **Release Category:** PATCH (Tunnel Stability, Speed Engine, Auto-Connect Ping & Clean Release Builds)
+
+### Performance & Stability Improvements
+- **Eliminated 1–2 Minute Tunnel Stalls:** Replaced `Dispatchers.IO` (64-thread cap) inside `TunForwarder` with a dedicated unbounded cached I/O thread pool so 60+ concurrent app sockets no longer starve DNS or new TCP handshakes.
+- **Non-Blocking TUN Loop & Write Batching:** Moved TUN packet writing onto a dedicated channel-backed writer coroutine (`tunWriteChannel`), introduced per-flow asynchronous outbound queues with greedy batch coalescing (up to 32 KB per flush), enabled `TCP_NODELAY`, `SO_KEEPALIVE`, `256 KB` socket buffers, and prioritized fast SSH ciphers (`aes128-gcm@openssh.com`, `chacha20-poly1305@openssh.com`, `aes128-ctr`).
+- **TCP Out-of-Order Reassembly & TTL-Aware DNS Cache:** Added modular 32-bit sequence ordering, out-of-order segment buffering (`TreeMap`), 1500-byte MTU / 1460-byte TCP MSS, and an in-memory TTL-aware DNS cache to avoid redundant SSH round trips on every lookup.
+- **Auto-Reconnect Health Watchdog & Network Failover:** Added 3-second SSH liveness monitoring with exponential backoff (`1.5s`–`8s`) and `ConnectivityManager` callbacks for seamless Wi-Fi/mobile network switching without manual Reconnect.
+
+### Feature & CI Updates
+- **Auto-Connect Config Ping (`google.com`):** Tapping **Ping** while disconnected now automatically connects through each saved SSH config (including ProxyJump relays), measures `www.google.com:443` latency per config, displays per-config latency badges directly in the server list, and disconnects cleanly.
+- **Clean Release APKs (No `-debug`):** Updated `.github/workflows/android-release.yml` to always build signed `release` multi-ABI APKs (`xConnect-<version>-Android-<abi>.apk`) with no `-debug` suffix or debug APK fallback.
+
+---
+
 ## [0.3.0] - 2026-12-11
 - **Product Name:** xConnect
 - **New Version:** `0.3.0` (Beta, `versionCode = 11`)

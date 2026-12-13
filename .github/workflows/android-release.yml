@@ -81,45 +81,45 @@ jobs:
       - name: Run unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      - name: Build multi-architecture APKs
+      - name: Build multi-architecture release APKs
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SECRET_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
-            export KEYSTORE_PATH="${{ github.workspace }}/my-upload-key.jks"
-            ./gradlew :app:assembleRelease -PenableAbiSplits=true --stacktrace
-            echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
-            echo "APK_OUTPUT_DIR=app/build/outputs/apk/release" >> "$GITHUB_ENV"
+            export STORE_PASSWORD="$SECRET_STORE_PASSWORD"
+            export KEY_PASSWORD="$SECRET_KEY_PASSWORD"
+            echo "Using repository release signing keystore."
           else
-            echo "Release signing secrets not configured; building installable debug-signed multi-ABI APKs."
-            ./gradlew :app:assembleDebug -PenableAbiSplits=true --stacktrace
-            echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
-            echo "APK_OUTPUT_DIR=app/build/outputs/apk/debug" >> "$GITHUB_ENV"
+            export STORE_PASSWORD="xconnect_release_keystore_pass"
+            export KEY_PASSWORD="xconnect_release_keystore_pass"
+            keytool -genkeypair -v -keystore my-upload-key.jks \
+              -storepass "$STORE_PASSWORD" -alias upload -keypass "$KEY_PASSWORD" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=xConnect,O=xConnect,C=US"
+            echo "Generated release signing keystore for CI package."
           fi
+          export KEYSTORE_PATH="${{ github.workspace }}/my-upload-key.jks"
+          ./gradlew :app:assembleRelease -PenableAbiSplits=true --stacktrace
 
       - name: Package multi-ABI APKs and generate checksums
         run: |
           rm -rf dist
           mkdir -p dist
+          APK_OUTPUT_DIR="app/build/outputs/apk/release"
           ABIS=("arm64-v8a" "armeabi-v7a" "x86" "x86_64" "universal")
 
           for ABI in "${ABIS[@]}"; do
-            SRC_APK="${APK_OUTPUT_DIR}/app-${ABI}-${BUILD_VARIANT}.apk"
+            SRC_APK="${APK_OUTPUT_DIR}/app-${ABI}-release.apk"
             if [ ! -f "$SRC_APK" ]; then
               echo "Error: Expected APK not found: $SRC_APK"
               ls -la "$APK_OUTPUT_DIR" || true
               exit 1
             fi
 
-            if [ "$BUILD_VARIANT" = "release" ]; then
-              DEST_NAME="xConnect-${APP_VERSION}-Android-${ABI}.apk"
-            else
-              DEST_NAME="xConnect-${APP_VERSION}-Android-${ABI}-debug.apk"
-            fi
-
+            DEST_NAME="xConnect-${APP_VERSION}-Android-${ABI}.apk"
             cp "$SRC_APK" "dist/${DEST_NAME}"
             echo "Packaged: dist/${DEST_NAME}"
           done
@@ -134,7 +134,7 @@ jobs:
       - name: Upload multi-ABI APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: xConnect-${{ env.APP_VERSION }}-Android-APKs-${{ env.BUILD_VARIANT }}
+          name: xConnect-${{ env.APP_VERSION }}-Android-APKs
           path: dist/*
           retention-days: 30
 
@@ -143,13 +143,13 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.APP_VERSION }}
-          name: xConnect v${{ env.APP_VERSION }} (${{ env.BUILD_VARIANT }})
+          name: xConnect v${{ env.APP_VERSION }}
           prerelease: ${{ startsWith(env.APP_VERSION, '0.') }}
           target_commitish: ${{ github.sha }}
           files: dist/*
           generate_release_notes: true
           body: |
-            ### xConnect v${{ env.APP_VERSION }} (${{ env.BUILD_VARIANT }})
+            ### xConnect v${{ env.APP_VERSION }}
 
             Choose the APK matching your device CPU architecture:
             - **`arm64-v8a`**: Modern 64-bit ARM phones and tablets (recommended for most devices)

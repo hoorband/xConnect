@@ -3,13 +3,15 @@ package com.example.vpn
 
 import com.jcraft.jsch.ChannelDirectTCPIP
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.FileDescriptor
@@ -17,13 +19,15 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
+import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlin.random.Random
 
 class TunForwarder(
     private val tunFd: FileDescriptor,
     private val sshManager: SshTunnelManager,
+    @Suppress("UNUSED_PARAMETER")
     private val scope: CoroutineScope,
 ) {
     private data class TcpFlowKey(
@@ -33,43 +37,71 @@ class TunForwarder(
         val dstPort: Int,
     )
 
+    private data class CachedDnsEntry(
+        val wireResponse: ByteArray,
+        val expiresAtMs: Long,
+    )
+
     private class TcpFlowSession(
         val key: TcpFlowKey,
         var clientNextSeq: Long,
         var serverSeq: Long,
-        var remoteWindow: Int,
+        @Volatile var remoteWindow: Int,
         @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
         @Volatile var closed: Boolean = false,
         @Volatile var channel: ChannelDirectTCPIP? = null,
-        @Volatile var channelInput: InputStream? = null,
-        @Volatile var channelOutput: OutputStream? = null,
-        val pendingPayloads: MutableList<ByteArray> = mutableListOf(),
+        val outboundChannel: Channel<ByteArray> = Channel(capacity = OUTBOUND_QUEUE_CAPACITY),
+        val outOfOrderSegments: TreeMap<Long, ByteArray> = TreeMap(::compareSeqUnsigned),
         var readerJob: Job? = null,
-        val writeLock: Mutex = Mutex(),
+        var writerJob: Job? = null,
     )
+
+    private val ioExecutor = Executors.newCachedThreadPool()
+    private val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+    private val forwarderScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     private val tunInput = FileInputStream(tunFd)
     private val tunOutput = FileOutputStream(tunFd)
-    private val tunWriteMutex = Mutex()
+    private val tunWriteChannel = Channel<ByteArray>(capacity = TUN_WRITE_QUEUE_CAPACITY)
     private val tcpFlows = ConcurrentHashMap<TcpFlowKey, TcpFlowSession>()
+    private val dnsCache = ConcurrentHashMap<String, CachedDnsEntry>()
 
     @Volatile
     private var running = true
 
     fun start(): Job {
-        val reaperJob = scope.launch(Dispatchers.IO) {
+        forwarderScope.launch {
+            try {
+                for (packet in tunWriteChannel) {
+                    if (!running) break
+                    runCatching {
+                        tunOutput.write(packet)
+                        VpnStateHolder.addTrafficBytes(inDelta = packet.size.toLong(), outDelta = 0L)
+                    }
+                }
+            } catch (_: Throwable) {
+                // TUN closed
+            }
+        }
+
+        val reaperJob = forwarderScope.launch {
             while (isActive && running) {
-                delay(15_000L)
+                delay(30_000L)
                 val now = System.currentTimeMillis()
                 tcpFlows.entries.forEach { (key, flow) ->
-                    if (now - flow.lastActiveMs > FLOW_IDLE_TIMEOUT_MS) {
-                        closeTcpFlow(key, flow, sendRst = true)
+                    val channelClosed = flow.channel?.isClosed == true
+                    val idleExpired = now - flow.lastActiveMs > FLOW_IDLE_TIMEOUT_MS
+                    if (channelClosed || idleExpired) {
+                        closeTcpFlow(key, flow, sendRst = !channelClosed)
                     }
+                }
+                if (dnsCache.size > MAX_DNS_CACHE_ENTRIES) {
+                    dnsCache.entries.removeIf { it.value.expiresAtMs <= now }
                 }
             }
         }
 
-        return scope.launch(Dispatchers.IO) {
+        return forwarderScope.launch {
             val buffer = ByteArray(32_768)
             try {
                 while (isActive && running) {
@@ -87,7 +119,7 @@ class TunForwarder(
                                     udp.payloadOffset,
                                     udp.payloadOffset + udp.payloadLength,
                                 )
-                                scope.launch(Dispatchers.IO) {
+                                forwarderScope.launch {
                                     handleDnsQuery(ip, udp, dnsQuery)
                                 }
                             }
@@ -111,11 +143,16 @@ class TunForwarder(
     }
 
     fun stop() {
+        if (!running) return
         running = false
         tcpFlows.entries.forEach { (key, flow) ->
             closeTcpFlow(key, flow, sendRst = false)
         }
         tcpFlows.clear()
+        dnsCache.clear()
+        tunWriteChannel.close()
+        forwarderScope.cancel()
+        runCatching { ioExecutor.shutdownNow() }
     }
 
     private suspend fun handleDnsQuery(
@@ -124,6 +161,28 @@ class TunForwarder(
         dnsQuery: ByteArray,
     ) {
         val hostName = PacketUtils.extractDnsQuestionName(dnsQuery) ?: "unknown"
+        val qType = PacketUtils.extractDnsQuestionType(dnsQuery)
+        val cacheKey = "$qType:${hostName.lowercase()}"
+        val now = System.currentTimeMillis()
+
+        val cached = dnsCache[cacheKey]
+        if (cached != null && cached.expiresAtMs > now && cached.wireResponse.size >= 12 && dnsQuery.size >= 2) {
+            val copy = cached.wireResponse.copyOf()
+            copy[0] = dnsQuery[0]
+            copy[1] = dnsQuery[1]
+            VpnStateHolder.recordDnsQuery(hostName, 1L)
+            enqueueTunWrite(
+                PacketUtils.buildIpUdpPacket(
+                    srcIp = ip.dstIp,
+                    dstIp = ip.srcIp,
+                    srcPort = udp.dstPort,
+                    dstPort = udp.srcPort,
+                    payload = copy,
+                ),
+            )
+            return
+        }
+
         val startMs = System.currentTimeMillis()
         val responseWire = try {
             val destDnsServer = PacketUtils.intToIpString(ip.dstIp).let {
@@ -132,24 +191,31 @@ class TunForwarder(
             val resp = queryDnsOverSshTcp(destDnsServer, dnsQuery)
             val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             VpnStateHolder.recordDnsQuery(hostName, latencyMs)
+            val ttlSec = PacketUtils.extractDnsMinTtlSeconds(resp)
+            if (ttlSec > 0L && dnsCache.size < MAX_DNS_CACHE_ENTRIES) {
+                dnsCache[cacheKey] = CachedDnsEntry(
+                    wireResponse = resp,
+                    expiresAtMs = System.currentTimeMillis() + ttlSec * 1_000L,
+                )
+            }
             resp
-        } catch (t: Throwable) {
-            VpnStateHolder.log(LogLevel.WARN, "DNS over SSH TCP failed for $hostName: ${t.message}")
+        } catch (_: Throwable) {
             PacketUtils.buildDnsServfailResponse(dnsQuery)
         }
 
-        val responsePacket = PacketUtils.buildIpUdpPacket(
-            srcIp = ip.dstIp,
-            dstIp = ip.srcIp,
-            srcPort = udp.dstPort,
-            dstPort = udp.srcPort,
-            payload = responseWire,
+        enqueueTunWrite(
+            PacketUtils.buildIpUdpPacket(
+                srcIp = ip.dstIp,
+                dstIp = ip.srcIp,
+                srcPort = udp.dstPort,
+                dstPort = udp.srcPort,
+                payload = responseWire,
+            ),
         )
-        writePacketToTun(responsePacket)
     }
 
     private fun queryDnsOverSshTcp(dnsServerIp: String, dnsQuery: ByteArray): ByteArray {
-        val channel = sshManager.openDirectTcpChannel(dnsServerIp, 53)
+        val channel = sshManager.openDirectTcpChannel(dnsServerIp, 53, timeoutMs = DNS_CHANNEL_TIMEOUT_MS)
         try {
             val out = DataOutputStream(channel.outputStream)
             out.writeShort(dnsQuery.size)
@@ -169,7 +235,7 @@ class TunForwarder(
         }
     }
 
-    private suspend fun handleTcpPacket(
+    private fun handleTcpPacket(
         packet: ByteArray,
         ip: PacketUtils.IpHeader,
         tcp: PacketUtils.TcpHeader,
@@ -215,23 +281,35 @@ class TunForwarder(
                 ackNum = (tcp.seqNum + 1L) and 0xFFFFFFFFL,
                 flags = PacketUtils.TCP_RST or PacketUtils.TCP_ACK,
             )
-            writePacketToTun(rst)
+            tunWriteChannel.trySend(rst)
             return
         }
 
         session.lastActiveMs = System.currentTimeMillis()
-        session.remoteWindow = tcp.window.coerceAtLeast(4096)
+        session.remoteWindow = tcp.window
 
         if (tcp.payloadLength > 0) {
             val payload = packet.copyOfRange(tcp.payloadOffset, tcp.payloadOffset + tcp.payloadLength)
-            val expectedSeq = session.clientNextSeq
-            if (tcp.seqNum == expectedSeq) {
-                session.clientNextSeq = (expectedSeq + payload.size.toLong()) and 0xFFFFFFFFL
-                forwardClientPayload(key, session, payload)
-                sendAck(key, session)
-            } else {
-                sendAck(key, session)
+            val diff = compareSeqUnsigned(tcp.seqNum, session.clientNextSeq)
+
+            if (diff == 0) {
+                enqueueClientBytes(session, payload)
+                session.clientNextSeq = (session.clientNextSeq + payload.size.toLong()) and 0xFFFFFFFFL
+                drainOutOfOrderSegments(session)
+            } else if (diff > 0 && diff <= MAX_OOO_BYTES && session.outOfOrderSegments.size < MAX_OOO_SEGMENTS) {
+                // Future segment arrived out-of-order: buffer it instead of dropping
+                session.outOfOrderSegments[tcp.seqNum] = payload
+            } else if (diff < 0) {
+                // Retransmission or partial overlap: accept only trailing unreceived bytes if any
+                val overlap = -diff
+                if (overlap < payload.size) {
+                    val freshTail = payload.copyOfRange(overlap, payload.size)
+                    enqueueClientBytes(session, freshTail)
+                    session.clientNextSeq = (session.clientNextSeq + freshTail.size.toLong()) and 0xFFFFFFFFL
+                    drainOutOfOrderSegments(session)
+                }
             }
+            sendAckImmediate(key, session)
         }
 
         if (tcp.hasFlag(PacketUtils.TCP_FIN)) {
@@ -246,16 +324,46 @@ class TunForwarder(
                 flags = PacketUtils.TCP_FIN or PacketUtils.TCP_ACK,
             )
             session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
-            writePacketToTun(finAck)
+            tunWriteChannel.trySend(finAck)
             closeTcpFlow(key, session, sendRst = false)
         }
     }
 
+    private fun drainOutOfOrderSegments(session: TcpFlowSession) {
+        while (session.outOfOrderSegments.isNotEmpty()) {
+            val firstEntry = session.outOfOrderSegments.firstEntry() ?: break
+            val segSeq = firstEntry.key
+            val segData = firstEntry.value
+            val diff = compareSeqUnsigned(segSeq, session.clientNextSeq)
+            if (diff > 0) {
+                break
+            }
+            session.outOfOrderSegments.remove(segSeq)
+            if (diff == 0) {
+                enqueueClientBytes(session, segData)
+                session.clientNextSeq = (session.clientNextSeq + segData.size.toLong()) and 0xFFFFFFFFL
+            } else {
+                val overlap = -diff
+                if (overlap < segData.size) {
+                    val tail = segData.copyOfRange(overlap, segData.size)
+                    enqueueClientBytes(session, tail)
+                    session.clientNextSeq = (session.clientNextSeq + tail.size.toLong()) and 0xFFFFFFFFL
+                }
+            }
+        }
+    }
+
+    private fun enqueueClientBytes(session: TcpFlowSession, data: ByteArray) {
+        if (!session.closed && running) {
+            session.outboundChannel.trySend(data)
+        }
+    }
+
     private fun openUpstreamTcpSession(key: TcpFlowKey, session: TcpFlowSession) {
-        scope.launch(Dispatchers.IO) {
+        forwarderScope.launch {
             val destHost = PacketUtils.intToIpString(key.dstIp)
             try {
-                val channel = sshManager.openDirectTcpChannel(destHost, key.dstPort)
+                val channel = sshManager.openDirectTcpChannel(destHost, key.dstPort, timeoutMs = TCP_CHANNEL_TIMEOUT_MS)
                 if (session.closed || !running) {
                     runCatching { channel.disconnect() }
                     return@launch
@@ -263,8 +371,6 @@ class TunForwarder(
                 val chIn = channel.inputStream
                 val chOut = channel.outputStream
                 session.channel = channel
-                session.channelInput = chIn
-                session.channelOutput = chOut
 
                 val synAck = PacketUtils.buildIpTcpPacket(
                     srcIp = key.dstIp,
@@ -278,44 +384,36 @@ class TunForwarder(
                     mssValue = TCP_MSS,
                 )
                 session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
-                writePacketToTun(synAck)
+                enqueueTunWrite(synAck)
 
-                session.writeLock.withLock {
-                    if (session.pendingPayloads.isNotEmpty()) {
-                        for (pending in session.pendingPayloads) {
-                            chOut.write(pending)
+                // Dedicated writer coroutine with greedy batch coalescing
+                session.writerJob = forwarderScope.launch {
+                    val batchBuf = ByteArrayOutputStream(32_768)
+                    try {
+                        for (firstChunk in session.outboundChannel) {
+                            if (session.closed || !running) break
+                            batchBuf.reset()
+                            batchBuf.write(firstChunk)
+                            while (batchBuf.size() < 32_768) {
+                                val next = session.outboundChannel.tryReceive().getOrNull() ?: break
+                                batchBuf.write(next)
+                            }
+                            chOut.write(batchBuf.toByteArray())
+                            chOut.flush()
                         }
-                        chOut.flush()
-                        session.pendingPayloads.clear()
+                    } catch (_: Throwable) {
+                        if (!session.closed && running) {
+                            closeTcpFlow(key, session, sendRst = true)
+                        }
                     }
                 }
 
-                session.readerJob = scope.launch(Dispatchers.IO) {
+                // Dedicated reader coroutine
+                session.readerJob = forwarderScope.launch {
                     pumpUpstreamToTun(key, session, chIn)
                 }
-            } catch (t: Throwable) {
-                VpnStateHolder.log(LogLevel.WARN, "TCP channel failed ($destHost:${key.dstPort}): ${t.message}")
+            } catch (_: Throwable) {
                 closeTcpFlow(key, session, sendRst = true)
-            }
-        }
-    }
-
-    private suspend fun forwardClientPayload(
-        key: TcpFlowKey,
-        session: TcpFlowSession,
-        payload: ByteArray,
-    ) {
-        session.writeLock.withLock {
-            val out = session.channelOutput
-            if (out == null) {
-                session.pendingPayloads.add(payload)
-            } else {
-                try {
-                    out.write(payload)
-                    out.flush()
-                } catch (_: Throwable) {
-                    closeTcpFlow(key, session, sendRst = true)
-                }
             }
         }
     }
@@ -328,6 +426,11 @@ class TunForwarder(
         val readBuf = ByteArray(TCP_MSS)
         try {
             while (!session.closed && running) {
+                var waits = 0
+                while (session.remoteWindow in 0 until 512 && waits < 5 && !session.closed && running) {
+                    delay(10L)
+                    waits++
+                }
                 val count = chIn.read(readBuf)
                 if (count < 0) {
                     val finPacket = PacketUtils.buildIpTcpPacket(
@@ -340,13 +443,12 @@ class TunForwarder(
                         flags = PacketUtils.TCP_FIN or PacketUtils.TCP_ACK,
                     )
                     session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
-                    writePacketToTun(finPacket)
+                    enqueueTunWrite(finPacket)
                     closeTcpFlow(key, session, sendRst = false)
                     break
                 }
                 if (count > 0) {
                     session.lastActiveMs = System.currentTimeMillis()
-                    val chunk = readBuf.copyOf(count)
                     val dataPacket = PacketUtils.buildIpTcpPacket(
                         srcIp = key.dstIp,
                         dstIp = key.srcIp,
@@ -355,10 +457,12 @@ class TunForwarder(
                         seqNum = session.serverSeq,
                         ackNum = session.clientNextSeq,
                         flags = PacketUtils.TCP_PSH or PacketUtils.TCP_ACK,
-                        payload = chunk,
+                        payload = readBuf,
+                        payloadOffset = 0,
+                        payloadLength = count,
                     )
                     session.serverSeq = (session.serverSeq + count.toLong()) and 0xFFFFFFFFL
-                    writePacketToTun(dataPacket)
+                    enqueueTunWrite(dataPacket)
                 }
             }
         } catch (_: Throwable) {
@@ -368,7 +472,7 @@ class TunForwarder(
         }
     }
 
-    private suspend fun sendAck(key: TcpFlowKey, session: TcpFlowSession) {
+    private fun sendAckImmediate(key: TcpFlowKey, session: TcpFlowSession) {
         val ackPacket = PacketUtils.buildIpTcpPacket(
             srcIp = key.dstIp,
             dstIp = key.srcIp,
@@ -378,15 +482,12 @@ class TunForwarder(
             ackNum = session.clientNextSeq,
             flags = PacketUtils.TCP_ACK,
         )
-        writePacketToTun(ackPacket)
+        tunWriteChannel.trySend(ackPacket)
     }
 
-    private suspend fun writePacketToTun(packet: ByteArray) {
-        tunWriteMutex.withLock {
-            runCatching {
-                tunOutput.write(packet)
-                VpnStateHolder.addTrafficBytes(inDelta = packet.size.toLong(), outDelta = 0L)
-            }
+    private suspend fun enqueueTunWrite(packet: ByteArray) {
+        if (running) {
+            runCatching { tunWriteChannel.send(packet) }
         }
     }
 
@@ -394,26 +495,37 @@ class TunForwarder(
         if (session.closed) return
         session.closed = true
         tcpFlows.remove(key, session)
+        session.outboundChannel.close()
+        session.writerJob?.cancel()
         session.readerJob?.cancel()
         runCatching { session.channel?.disconnect() }
         if (sendRst && running) {
-            scope.launch(Dispatchers.IO) {
-                val rst = PacketUtils.buildIpTcpPacket(
-                    srcIp = key.dstIp,
-                    dstIp = key.srcIp,
-                    srcPort = key.dstPort,
-                    dstPort = key.srcPort,
-                    seqNum = session.serverSeq,
-                    ackNum = session.clientNextSeq,
-                    flags = PacketUtils.TCP_RST or PacketUtils.TCP_ACK,
-                )
-                writePacketToTun(rst)
-            }
+            val rst = PacketUtils.buildIpTcpPacket(
+                srcIp = key.dstIp,
+                dstIp = key.srcIp,
+                srcPort = key.dstPort,
+                dstPort = key.srcPort,
+                seqNum = session.serverSeq,
+                ackNum = session.clientNextSeq,
+                flags = PacketUtils.TCP_RST or PacketUtils.TCP_ACK,
+            )
+            tunWriteChannel.trySend(rst)
         }
     }
 
     companion object {
-        private const val TCP_MSS = 1360
-        private const val FLOW_IDLE_TIMEOUT_MS = 120_000L
+        private const val TCP_MSS = 1460
+        private const val FLOW_IDLE_TIMEOUT_MS = 300_000L
+        private const val DNS_CHANNEL_TIMEOUT_MS = 5_000
+        private const val TCP_CHANNEL_TIMEOUT_MS = 8_000
+        private const val OUTBOUND_QUEUE_CAPACITY = 256
+        private const val TUN_WRITE_QUEUE_CAPACITY = 1024
+        private const val MAX_OOO_BYTES = 262_144
+        private const val MAX_OOO_SEGMENTS = 64
+        private const val MAX_DNS_CACHE_ENTRIES = 512
+
+        private fun compareSeqUnsigned(a: Long, b: Long): Int {
+            return ((a - b).toInt())
+        }
     }
 }

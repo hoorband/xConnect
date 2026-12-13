@@ -151,11 +151,14 @@ object PacketUtils {
         window: Int = 65535,
         payload: ByteArray = ByteArray(0),
         includeMssOption: Boolean = false,
-        mssValue: Int = 1360,
+        mssValue: Int = 1460,
+        payloadOffset: Int = 0,
+        payloadLength: Int = payload.size - payloadOffset,
     ): ByteArray {
+        val safeLen = payloadLength.coerceAtLeast(0)
         val optionsLen = if (includeMssOption) 4 else 0
         val tcpHeaderLen = 20 + optionsLen
-        val tcpLen = tcpHeaderLen + payload.size
+        val tcpLen = tcpHeaderLen + safeLen
         val totalLen = 20 + tcpLen
         val buf = ByteArray(totalLen)
 
@@ -175,8 +178,8 @@ object PacketUtils {
             buf[41] = 0x04
             writeUShort(buf, 42, mssValue)
         }
-        if (payload.isNotEmpty()) {
-            System.arraycopy(payload, 0, buf, 20 + tcpHeaderLen, payload.size)
+        if (safeLen > 0) {
+            System.arraycopy(payload, payloadOffset, buf, 20 + tcpHeaderLen, safeLen)
         }
 
         val tcpChecksum = computeTransportChecksum(
@@ -220,6 +223,42 @@ object PacketUtils {
             idx += labelLen
         }
         return if (labels.isEmpty()) null else labels.joinToString(".")
+    }
+
+    fun extractDnsQuestionType(dns: ByteArray, offset: Int = 0, length: Int = dns.size): Int {
+        if (length < 17) return 0
+        val qdCount = readUShort(dns, offset + 4)
+        if (qdCount <= 0) return 0
+        val next = skipDnsName(dns, offset + 12) ?: return 0
+        if (next + 4 > offset + length) return 0
+        return readUShort(dns, next)
+    }
+
+    fun extractDnsMinTtlSeconds(dns: ByteArray, defaultTtl: Long = 90L): Long {
+        if (dns.size < 12) return defaultTtl
+        val rcode = dns[3].toInt() and 0x0F
+        if (rcode != 0) return 0L
+        val qdCount = readUShort(dns, 4)
+        val anCount = readUShort(dns, 6)
+        if (anCount <= 0) return 15L
+        var idx = 12
+        repeat(qdCount) {
+            idx = skipDnsName(dns, idx) ?: return defaultTtl
+            if (idx + 4 > dns.size) return defaultTtl
+            idx += 4
+        }
+        var minTtl = Long.MAX_VALUE
+        repeat(anCount) {
+            idx = skipDnsName(dns, idx) ?: return minTtl.takeIf { it != Long.MAX_VALUE } ?: defaultTtl
+            if (idx + 10 > dns.size) return minTtl.takeIf { it != Long.MAX_VALUE } ?: defaultTtl
+            val ttl = readUInt(dns, idx + 4)
+            val rdLength = readUShort(dns, idx + 8)
+            idx += 10 + rdLength
+            if (ttl in 1..minTtl) {
+                minTtl = ttl
+            }
+        }
+        return if (minTtl == Long.MAX_VALUE) defaultTtl else minTtl.coerceIn(30L, 300L)
     }
 
     fun buildDnsQueryPacket(domain: String, qType: Int = 1): ByteArray {

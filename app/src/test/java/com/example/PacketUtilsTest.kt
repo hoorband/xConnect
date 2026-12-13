@@ -77,4 +77,53 @@ class PacketUtilsTest {
         assertEquals(query[1], servfail[1])
         assertEquals(0x82.toByte(), servfail[3])
     }
+
+    @Test
+    fun `buildIpTcpPacket slices payload using payloadOffset and payloadLength`() {
+        val backing = byteArrayOf(9, 9, 1, 2, 3, 4, 8, 8)
+        val packet = PacketUtils.buildIpTcpPacket(
+            srcIp = PacketUtils.ipStringToInt("93.184.216.34"),
+            dstIp = PacketUtils.ipStringToInt("10.8.0.2"),
+            srcPort = 443,
+            dstPort = 51000,
+            seqNum = 100L,
+            ackNum = 200L,
+            flags = PacketUtils.TCP_ACK or PacketUtils.TCP_PSH,
+            payload = backing,
+            payloadOffset = 2,
+            payloadLength = 4,
+        )
+        val ip = PacketUtils.parseIpHeader(packet, packet.size)!!
+        val tcp = PacketUtils.parseTcpHeader(packet, ip)!!
+        assertEquals(4, tcp.payloadLength)
+        assertEquals(1, packet[tcp.payloadOffset].toInt())
+        assertEquals(4, packet[tcp.payloadOffset + 3].toInt())
+    }
+
+    @Test
+    fun `extractDnsQuestionType and extractDnsMinTtlSeconds parse query and answer TTL`() {
+        val queryA = PacketUtils.buildDnsQueryPacket("google.com", qType = 1)
+        val queryAaaa = PacketUtils.buildDnsQueryPacket("google.com", qType = 28)
+        assertEquals(1, PacketUtils.extractDnsQuestionType(queryA))
+        assertEquals(28, PacketUtils.extractDnsQuestionType(queryAaaa))
+
+        // Build minimal DNS response with 1 question ("a.com") + 1 A record answer with TTL=120s
+        val response = byteArrayOf(
+            0x12, 0x34, // TxID
+            0x81.toByte(), 0x80.toByte(), // Response, no error
+            0x00, 0x01, // QDCOUNT = 1
+            0x00, 0x01, // ANCOUNT = 1
+            0x00, 0x00, 0x00, 0x00,
+            // Question: 1 'a' 3 'c''o''m' 0, type A, class IN
+            0x01, 'a'.code.toByte(), 0x03, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0x00,
+            0x00, 0x01, 0x00, 0x01,
+            // Answer: pointer 0xC00C, type A, class IN, TTL=120 (0x00000078), rdLen=4, 1.2.3.4
+            0xC0.toByte(), 0x0C,
+            0x00, 0x01, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x78,
+            0x00, 0x04,
+            0x01, 0x02, 0x03, 0x04,
+        )
+        assertEquals(120L, PacketUtils.extractDnsMinTtlSeconds(response))
+    }
 }
